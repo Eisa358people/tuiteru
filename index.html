@@ -133,6 +133,13 @@ button:active { transform: translateY(2px); filter: brightness(.97); }
   #status { margin: 8px; font-size: 14px; }
   .garden-footer { display: none; }
 }
+
+.himari-card { display:flex; align-items:center; gap:12px; max-width:440px; margin:0 auto 18px; padding:10px 14px; border:2px solid #f4c6d8; border-radius:22px; background:rgba(255,255,255,.88); box-shadow:0 4px 12px rgba(190,100,140,.10); text-align:left; }
+.himari-avatar { width:88px; height:104px; flex:0 0 88px; object-fit:cover; object-position:center 25%; border-radius:18px; border:2px solid #f3c0d3; }
+.himari-message { color:#713b58; font-size:17px; font-weight:700; line-height:1.5; }
+.himari-sub { display:block; margin-top:3px; color:#8b6a7a; font-size:13px; font-weight:500; }
+@media (max-width:380px) { .himari-card { gap:9px; padding:8px 10px; } .himari-avatar { width:72px; height:88px; flex-basis:72px; } .himari-message { font-size:15px; } }
+
 </style>
 </head>
 
@@ -143,6 +150,11 @@ button:active { transform: translateY(2px); filter: brightness(.97); }
     <span class="title-line-two">カウンター <span class="title-clover">🍀</span></span>
     <div class="title-arc"></div>
 </h1>
+
+<div class="himari-card">
+  <img class="himari-avatar" src="himari-avatar.jpg" alt="ヒマリさん">
+  <div class="himari-message" id="himariMessage">こんにちは！今日もツイてるを楽しみましょう！<span class="himari-sub">ヒマリさんより 🍀</span></div>
+</div>
 
 <div class="count-panel"><div id="count">0</div></div>
 
@@ -670,193 +682,136 @@ window.addEventListener("load", function() {
 
 
 /* =========================
-   音声認識をもう一度開始
+   iOS Safari向け 音声認識管理
+   1セッションごとに認識器を作り直し、終了後に再開する
 ========================= */
+let restartTimer = null;
+let recognitionStarting = false;
+let voiceSessionId = 0;
+let restartDelay = 700;
 
-function listenAgain() {
+function setHimariMessage(message) {
+    const box = document.getElementById("himariMessage");
+    if (box) box.innerHTML = message + '<span class="himari-sub">ヒマリさんより 🍀</span>';
+}
 
-    if (!listening || stopping) {
+function scheduleVoiceRestart(sessionId) {
+    if (!listening || stopping || sessionId !== voiceSessionId) return;
+    if (restartTimer) clearTimeout(restartTimer);
+    restartTimer = setTimeout(function() {
+        if (listening && !stopping && sessionId === voiceSessionId) {
+            startRecognitionSession(sessionId);
+        }
+    }, restartDelay);
+}
+
+function startRecognitionSession(sessionId) {
+    if (!listening || stopping || sessionId !== voiceSessionId || recognitionStarting) return;
+    const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+    if (!SpeechRecognition) {
+        listening = false;
+        document.getElementById("status").textContent = "このブラウザは音声認識に対応していません。";
         return;
     }
+
+    recognitionStarting = true;
+    const currentRecognition = new SpeechRecognition();
+    recognition = currentRecognition;
+    currentRecognition.lang = "ja-JP";
+    currentRecognition.continuous = true;
+    currentRecognition.interimResults = false;
+    currentRecognition.maxAlternatives = 5;
+
+    currentRecognition.onstart = function() {
+        recognitionStarting = false;
+        restartDelay = 700;
+        document.getElementById("status").textContent = '🎤 聞いています……「ツイてる！」';
+    };
+
+    currentRecognition.onresult = function(event) {
+        if (!listening || stopping || sessionId !== voiceSessionId) return;
+        let hitCount = 0;
+        let heardText = "";
+        // final結果だけを処理し、同じ途中認識を重複カウントしない
+        for (let i = event.resultIndex; i < event.results.length; i++) {
+            const result = event.results[i];
+            if (!result.isFinal) continue;
+            heardText += result[0].transcript;
+            let best = 0;
+            for (let j = 0; j < result.length; j++) {
+                best = Math.max(best, countTuiteru(result[j].transcript));
+            }
+            hitCount += best;
+        }
+        if (hitCount > 0) {
+            for (let i = 0; i < hitCount; i++) countUp();
+            document.getElementById("status").textContent = "🍀 ツイてる！ × " + hitCount;
+            setHimariMessage("すごい！「ツイてる！」を " + hitCount + " 回キャッチしました！");
+        } else if (heardText) {
+            document.getElementById("status").textContent = '👂「' + heardText + '」と聞こえました';
+            setHimariMessage("もう一度、ゆっくり言ってみましょう！");
+        }
+    };
+
+    currentRecognition.onerror = function(event) {
+        recognitionStarting = false;
+        if (!listening || stopping || sessionId !== voiceSessionId) return;
+        // no-speech / aborted は再開対象。permission等は止めて案内する
+        if (event.error === "not-allowed" || event.error === "service-not-allowed") {
+            listening = false;
+            document.getElementById("status").textContent = "🎤 マイクの使用が許可されていません。iPhoneの設定をご確認ください。";
+            setHimariMessage("マイクの許可を確認してくださいね。");
+            return;
+        }
+        restartDelay = Math.min(Math.max(restartDelay * 1.5, 900), 4000);
+    };
+
+    currentRecognition.onend = function() {
+        recognitionStarting = false;
+        if (recognition === currentRecognition) recognition = null;
+        scheduleVoiceRestart(sessionId);
+    };
 
     try {
-
-        recognition.start();
-
-        document.getElementById("status").textContent =
-            "🎤 聞いています……「ツイてる！」";
-
-    } catch (e) {
-
-        setTimeout(
-            listenAgain,
-            300
-        );
+        currentRecognition.start();
+    } catch (error) {
+        recognitionStarting = false;
+        restartDelay = Math.min(Math.max(restartDelay * 1.5, 900), 4000);
+        scheduleVoiceRestart(sessionId);
     }
 }
-
-
-/* =========================
-   音声認識スタート
-========================= */
 
 function startVoice() {
- const SpeechRecognition =
-        window.SpeechRecognition ||
-        window.webkitSpeechRecognition;
-
+    if (listening) return;
+    const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
     if (!SpeechRecognition) {
-
-        document.getElementById("status").textContent =
-            "このブラウザは音声認識に対応していません。";
-
+        document.getElementById("status").textContent = "このブラウザは音声認識に対応していません。";
         return;
     }
-
-    if (listening) {
-        return;
-    }
-
+    if (restartTimer) clearTimeout(restartTimer);
     stopping = false;
     listening = true;
-
-    recognition =
-        new SpeechRecognition();
-
-    recognition.lang = "ja-JP";
-
-    recognition.continuous = false;
-
-    recognition.interimResults = false;
-
-    recognition.maxAlternatives = 5;
-
-
-    /* =====================
-       音声認識結果
-    ===================== */
-
-    recognition.onresult =
-        function(event) {
-
-            let hitCount = 0;
-
-            let heardText =
-                event.results[0][0].transcript;
-
-
-            for (
-                let i = 0;
-                i < event.results[0].length;
-                i++
-            ) {
-
-                const text =
-                    event.results[0][i].transcript;
-
-                const n =
-                    countTuiteru(text);
-
-                if (n > hitCount) {
-
-                    hitCount = n;
-                }
-            }
-
-
-            /* =================
-               ツイてるを認識
-            ================= */
-
-            if (hitCount > 0) {
-
-                for (
-                    let i = 0;
-                    i < hitCount;
-                    i++
-                ) {
-
-                    countUp();
-                }
-
-                document.getElementById("status").textContent =
-                    "🍀 ツイてる！ × " + hitCount;
-
-                sayTuiteru();
-
-            } else {
-
-                document.getElementById("status").textContent =
-                    "👂「" + heardText + "」と聞こえました";
-            }
-        };
-
-
-    /* =====================
-       エラー
-    ===================== */
-
-    recognition.onerror =
-        function() {
-
-            if (!stopping) {
-
-                setTimeout(
-                    listenAgain,
-                    300
-                );
-            }
-        };
-
-
-    /* =====================
-       音声認識終了
-    ===================== */
-
-    recognition.onend =
-        function() {
-
-            if (!stopping) {
-
-                setTimeout(
-                    listenAgain,
-                    300
-                );
-            }
-        };
-
-
-    /* =====================
-       開始
-    ===================== */
-
-    listenAgain();
+    recognitionStarting = false;
+    restartDelay = 700;
+    voiceSessionId++;
+    const sessionId = voiceSessionId;
+    setHimariMessage("がんばろう！「ツイてる！」を聞いています！");
+    startRecognitionSession(sessionId);
 }
 
-
-/* =========================
-   停止
-========================= */
-
 function stopVoice() {
-
     stopping = true;
-
     listening = false;
-
-    if (recognition) {
-
-        try {
-
-            recognition.stop();
-
-        } catch (e) {
-
-        }
+    voiceSessionId++;
+    if (restartTimer) { clearTimeout(restartTimer); restartTimer = null; }
+    const active = recognition;
+    recognition = null;
+    recognitionStarting = false;
+    if (active) {
+        try { active.onend = null; active.stop(); } catch (e) {}
     }
-
-    document.getElementById("status").textContent =
-        "⏹ 停止しました";
+    document.getElementById("status").textContent = "⏹ 停止しました";
+    setHimariMessage("お疲れさま！また一緒にツイてるを数えましょう！");
 }
 
 // 💾 記録のバックアップを書き出す
